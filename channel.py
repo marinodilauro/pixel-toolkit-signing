@@ -20,6 +20,8 @@ ASSETS = ("standard.apk", "native.apk", "receipt.json")
 DRAFT = "ptk-signing-transfer-v"
 REF = "refs/tags/ptk-dev/"
 MAX_APK = 128 * 1024 * 1024
+GITHUB_JSON = "application/vnd.github+json"
+OCTET_STREAM = "application/octet-stream"
 
 
 class Rejected(Exception):
@@ -27,9 +29,11 @@ class Rejected(Exception):
 
 
 class HttpFailure(Rejected):
-    def __init__(self, status):
+    """An HTTP status with fixed operation and endpoint labels."""
+
+    def __init__(self, status, phase, endpoint, server):
         self.status = status
-        super().__init__(f"GitHub returned HTTP {status}.")
+        super().__init__(f"{phase} [{endpoint}] {server} returned HTTP {status}.")
 
 
 def require(condition, message):
@@ -66,22 +70,24 @@ class HttpsRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urllib.parse.urlsplit(newurl)
         # GitHub sends authenticated downloads to time-limited HTTPS storage URLs.
-        require(req.get_method() == "GET" and target.scheme == "https" and not target.username and not target.password,
+        require(req.get_method() == "GET" and target.scheme == "https" and target.hostname
+                and target.username is None and target.password is None,
                 "Unexpected GitHub redirect.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class GitHub:
-    def __init__(self, token=None):
+    def __init__(self, token=None, *, phase="GitHub request"):
         self.token = token
+        self.phase = phase
         self.opener = urllib.request.build_opener(HttpsRedirect())
 
-    def open(self, path, method="GET", data=None, headers=None, octets=False):
+    def open(self, path, method="GET", data=None, headers=None, *, accept=GITHUB_JSON, endpoint="API metadata"):
         url = path if path.startswith("https://") else "https://api.github.com" + path
         parsed = urllib.parse.urlsplit(url)
         require(parsed.netloc in {"api.github.com", "uploads.github.com"}, "Unexpected GitHub API origin.")
         request = urllib.request.Request(url, data=data, method=method, headers={
-            "Accept": "application/octet-stream" if octets else "application/vnd.github+json",
+            "Accept": accept,
             "User-Agent": "pixel-toolkit-development-signing",
             "X-GitHub-Api-Version": "2026-03-10",
             **(headers or {}),
@@ -92,33 +98,45 @@ class GitHub:
         try:
             return self.opener.open(request, timeout=120)
         except urllib.error.HTTPError as error:
-            error.close()
-            raise HttpFailure(error.code) from None
+            with error:
+                server = "GitHub API" if error.geturl() == url else "redirect target"
+                raise HttpFailure(error.code, self.phase, endpoint, server) from None
+        except Rejected as error:
+            raise Rejected(f"{self.phase} [{endpoint}] {error}") from None
         except (OSError, ValueError):
-            raise Rejected("GitHub transport failed.") from None
+            raise Rejected(f"{self.phase} [{endpoint}] GitHub transport failed.") from None
 
-    def json(self, path, method="GET", payload=None):
+    def json(self, path, method="GET", payload=None, *, endpoint="API metadata"):
         headers = {"Content-Type": "application/json"} if payload is not None else None
-        with self.open(path, method, canonical(payload) if headers else None, headers) as response:
+        with self.open(path, method, canonical(payload) if headers else None, headers, endpoint=endpoint) as response:
             data = response.read(16 * 1024 * 1024 + 1)
         require(len(data) <= 16 * 1024 * 1024, "GitHub metadata is too large.")
         return json.loads(data) if data else None
 
-    def pages(self, path, key=None):
+    def pages(self, path, key=None, *, endpoint="API metadata"):
         for page in range(1, 101):
-            result = self.json(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+            result = self.json(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}", endpoint=endpoint)
             entries = result[key] if key else result
             yield from entries
             if len(entries) < 100:
                 return
         raise Rejected("GitHub metadata pagination limit reached.")
 
-    def download(self, path, destination, size, digest, maximum):
+    def download_artifact(self, artifact_id, destination, size, digest, maximum):
+        # The Actions API negotiates the redirect, even though storage serves ZIP bytes.
+        self._download(f"/repos/{SOURCE}/actions/artifacts/{int(artifact_id)}/zip", destination, size, digest, maximum,
+                       accept=GITHUB_JSON, endpoint="Actions artifact ZIP")
+
+    def download_release_asset(self, asset_id, destination, size, digest, maximum):
+        self._download(f"/repos/{SOURCE}/releases/assets/{int(asset_id)}", destination, size, digest, maximum,
+                       accept=OCTET_STREAM, endpoint="Release asset download")
+
+    def _download(self, path, destination, size, digest, maximum, *, accept, endpoint):
         require(type(size) is int and 0 < size <= maximum, "Invalid download size.")
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""), "Missing GitHub SHA-256 digest.")
         received = 0
         hashed = hashlib.sha256()
-        with self.open(path, octets=True) as source, destination.open("xb") as output:
+        with self.open(path, accept=accept, endpoint=endpoint) as source, destination.open("xb") as output:
             while block := source.read(1024 * 1024):
                 received += len(block)
                 require(received <= size, "Download exceeds the recorded size.")
@@ -134,8 +152,8 @@ class GitHub:
         size = path.stat().st_size
         with path.open("rb") as data, self.open(
             expected + "?" + urllib.parse.urlencode({"name": path.name}), "POST", data, {
-                "Content-Type": "application/octet-stream", "Content-Length": str(size),
-            }
+                "Content-Type": OCTET_STREAM, "Content-Length": str(size),
+            }, endpoint="Release asset upload"
         ) as response:
             asset = json.load(response)
         require(asset.get("state") == "uploaded" and asset.get("name") == path.name
@@ -144,7 +162,7 @@ class GitHub:
 
 
 def require_private(api):
-    repo = api.json("/repos/" + SOURCE)
+    repo = api.json("/repos/" + SOURCE, endpoint="repository metadata")
     require(repo.get("full_name") == SOURCE and repo.get("private") is True,
             "The application repository must be the authorized private destination.")
 
@@ -201,7 +219,8 @@ def find_draft(api, version):
 
 
 def checked_assets(api, release, receipt, path, download_apks):
-    assets = {item["name"]: item for item in api.pages(f"/repos/{SOURCE}/releases/{release['id']}/assets")}
+    assets = {item["name"]: item for item in api.pages(f"/repos/{SOURCE}/releases/{release['id']}/assets",
+                                                       endpoint="Release asset listing")}
     require(set(assets) == set(ASSETS), "The transfer is incomplete.")
     for profile in PROFILES:
         item = assets[profile + ".apk"]
@@ -209,17 +228,16 @@ def checked_assets(api, release, receipt, path, download_apks):
         require(item["digest"] == "sha256:" + expected["sha256"] and item["size"] == expected["size"],
                 "A transferred APK differs from the receipt.")
         if download_apks:
-            api.download(f"/repos/{SOURCE}/releases/assets/{item['id']}", path / item["name"],
-                         item["size"], item["digest"], MAX_APK)
+            api.download_release_asset(item["id"], path / item["name"], item["size"], item["digest"], MAX_APK)
 
 
 def read_receipt(api, release, path):
-    assets = list(api.pages(f"/repos/{SOURCE}/releases/{release['id']}/assets"))
+    assets = list(api.pages(f"/repos/{SOURCE}/releases/{release['id']}/assets", endpoint="Release asset listing"))
     files = [item for item in assets if item["name"] == "receipt.json" and item.get("state") == "uploaded"]
     if not files:
         return None
     require(len(files) == 1, "Ambiguous transfer receipt.")
     item = files[0]
     output = path / "received-receipt.json"
-    api.download(f"/repos/{SOURCE}/releases/assets/{item['id']}", output, item["size"], item["digest"], 64 * 1024)
+    api.download_release_asset(item["id"], output, item["size"], item["digest"], 64 * 1024)
     return json.loads(output.read_bytes())
