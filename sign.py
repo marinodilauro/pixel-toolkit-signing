@@ -15,11 +15,45 @@ import channel as c
 import verify_identity as identity
 import verify_packaging as packaging
 
+KEY_ALIAS = "pixel-toolkit-dev"
+PASSWORD_ENV = "PTK_DEV_KEYSTORE_PASSWORD"
 
-def quiet(*args, env=None, binary=False):
-    result = subprocess.run(args, check=False, capture_output=True, env=env, timeout=120)
-    c.require(result.returncode == 0, "A trusted SDK verification or signing command failed.")
-    return result.stdout if binary else None
+
+def run_tool(phase, *args, env=None):
+    try:
+        return subprocess.run(args, check=False, capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise c.Rejected(f"{phase} timed out.") from None
+    except OSError:
+        raise c.Rejected(f"{phase} could not start the required tool.") from None
+
+
+def checked_tool(phase, *args, env=None):
+    result = run_tool(phase, *args, env=env)
+    c.require(result.returncode == 0, f"{phase} failed.")
+
+
+def keytool_diagnosis(result, message):
+    # Only known, exact English keytool errors can select a public diagnostic.
+    return any(line.strip() == f"keytool error: {message}".encode()
+               for stream in (result.stdout, result.stderr) for line in stream.splitlines())
+
+
+def keystore_certificate(key, env):
+    keytool = ("keytool", "-J-Duser.language=en", "-J-Duser.country=US")
+    store = ("-storetype", "PKCS12", "-keystore", key, "-storepass:env", PASSWORD_ENV)
+    opened = run_tool("Opening the PKCS#12 keystore with keytool", *keytool, "-list", *store, env=env)
+    if opened.returncode:
+        if keytool_diagnosis(opened, "java.io.IOException: keystore password was incorrect"):
+            raise c.Rejected("keytool reported an incorrect PKCS#12 keystore password.")
+        raise c.Rejected("keytool could not open the PKCS#12 keystore.")
+
+    exported = run_tool("Exporting the certificate with keytool", *keytool, "-exportcert", *store,
+                        "-alias", KEY_ALIAS, env=env)
+    if exported.returncode and keytool_diagnosis(exported, f"java.lang.Exception: Alias <{KEY_ALIAS}> does not exist"):
+        raise c.Rejected("The required signing alias is missing from the PKCS#12 keystore.")
+    c.require(exported.returncode == 0 and exported.stdout, "keytool could not export the signing certificate.")
+    return exported.stdout
 
 
 def insulate_checks(tool_dir, debug, release, profile, version, signed):
@@ -29,9 +63,11 @@ def insulate_checks(tool_dir, debug, release, profile, version, signed):
     options = ["--standard"] if profile == "standard" else []
     if not signed:
         options.append("--unsigned-debug")
-    quiet(sys.executable, "-B", helpers / "verify_packaging.py", *options, tool_dir, debug, release)
+    checked_tool("APK packaging verification", sys.executable, "-B", helpers / "verify_packaging.py",
+                 *options, tool_dir, debug, release)
     if signed:
-        quiet(sys.executable, "-B", helpers / "verify_identity.py", profile, tool_dir, debug, str(version), c.PIN)
+        checked_tool("Signed APK identity and certificate verification", sys.executable, "-B",
+                     helpers / "verify_identity.py", profile, tool_dir, debug, str(version), c.PIN)
     else:
         # This module only reads the manifest and base versionCode.
         identity.verify_identity(tool_dir, debug, profile, version)
@@ -145,23 +181,28 @@ def reserve(work, _tools):
 
 
 def sign(work, tools):
-    password = c.secret("PTK_DEV_KEYSTORE_PASSWORD")
+    password = c.secret(PASSWORD_ENV)
     encoded = c.secret("PTK_DEV_KEYSTORE_B64")
     c.require(os.environ.get("PTK_DEV_CERT_SHA256", "").lower() == c.PIN, "The configured certificate pin is incorrect.")
-    # Only the two SDK calls see the password. No private transfer token is present in this step.
-    env = {**os.environ, "PTK_DEV_KEYSTORE_PASSWORD": password}
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise c.Rejected("The PKCS#12 keystore secret is not valid Base64.") from None
+    c.require(decoded, "The Base64 keystore secret decoded to an empty file.")
+    # Pass the exact value to the tools without shell expansion or putting it in arguments.
+    env = {**os.environ, PASSWORD_ENV: password}
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
         key = Path(folder) / "development.p12"
-        key.write_bytes(base64.b64decode(encoded, validate=True))
+        key.write_bytes(decoded)
         key.chmod(0o600)
-        der = quiet("keytool", "-exportcert", "-storetype", "PKCS12", "-keystore", key, "-alias", "pixel-toolkit-dev",
-                    "-storepass:env", "PTK_DEV_KEYSTORE_PASSWORD", env=env, binary=True)
+        der = keystore_certificate(key, env)
         c.require(hashlib.sha256(der).hexdigest() == c.PIN, "The keystore does not match the fixed channel certificate.")
-        for profile in c.PROFILES:
-            quiet(tools / "apksigner", "sign", "--ks", key, "--ks-type", "PKCS12", "--ks-key-alias", "pixel-toolkit-dev",
-                  "--ks-pass", "env:PTK_DEV_KEYSTORE_PASSWORD", "--key-pass", "env:PTK_DEV_KEYSTORE_PASSWORD",
-                  "--v4-signing-enabled", "false", "--out", work / f"{profile}.apk",
-                  work / profile / c.SOURCE_FILES[0], env=env)
+        for profile, label in (("standard", "Standard"), ("native", "Native Test")):
+            checked_tool(f"Signing the {label} APK with apksigner", tools / "apksigner", "sign",
+                         "--ks", key, "--ks-type", "PKCS12", "--ks-key-alias", KEY_ALIAS,
+                         "--ks-pass", f"env:{PASSWORD_ENV}", "--key-pass", f"env:{PASSWORD_ENV}",
+                         "--v4-signing-enabled", "false", "--out", work / f"{profile}.apk",
+                         work / profile / c.SOURCE_FILES[0], env=env)
 
 
 def verify_outputs(work, tools):
