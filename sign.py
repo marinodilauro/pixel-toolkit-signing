@@ -67,7 +67,7 @@ def check_controls(api):
 
 
 def verify_controls(_work, _tools):
-    check_controls(c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN")))
+    check_controls(c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN"), phase="Check public protections"))
 
 
 def approved_run(api, inputs):
@@ -77,7 +77,7 @@ def approved_run(api, inputs):
     c.require(re.fullmatch(r"[1-9][0-9]{0,17}", run_id) and re.fullmatch(r"[0-9a-f]{40}", sha)
               and re.fullmatch(r"[1-9][0-9]{0,5}", attempt), "Invalid reviewed source run, SHA or attempt.")
     c.require_private(api)
-    run = api.json(f"/repos/{c.SOURCE}/actions/runs/{run_id}")
+    run = api.json(f"/repos/{c.SOURCE}/actions/runs/{run_id}", endpoint="Actions run metadata")
     c.require(run["repository"]["full_name"] == c.SOURCE and run["head_repository"]["full_name"] == c.SOURCE,
               "The source run is not from the authorized repository.")
     c.require(run["head_sha"] == sha, "The source SHA does not match the approved commit.")
@@ -97,18 +97,19 @@ def artifact_for(items, profile, attempt):
 
 
 def fetch(work, _tools):
-    api = c.GitHub(c.secret("PTK_PRIVATE_ACTIONS_READ_TOKEN"))
+    api = c.GitHub(c.secret("PTK_PRIVATE_ACTIONS_READ_TOKEN"), phase="Collect private inputs")
     inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
     run = approved_run(api, inputs)
     plan = {"repository": c.SOURCE, "run_id": run["id"], "run_attempt": run["run_attempt"],
             "sha": run["head_sha"], "version": c.version_code(run["run_number"]), "inputs": {}}
-    artifacts = list(api.pages(f"/repos/{c.SOURCE}/actions/runs/{run['id']}/artifacts", "artifacts"))
+    artifacts = list(api.pages(f"/repos/{c.SOURCE}/actions/runs/{run['id']}/artifacts", "artifacts",
+                               endpoint="Actions artifact listing"))
     work.mkdir(mode=0o700)
     for profile in c.PROFILES:
         item = artifact_for(artifacts, profile, run["run_attempt"])
         plan["inputs"][profile] = {"id": item["id"], "digest": item["digest"]}
-        api.download(f"/repos/{c.SOURCE}/actions/artifacts/{item['id']}/zip",
-                     work / f"{profile}.zip", item["size_in_bytes"], item["digest"], 2 * c.MAX_APK + 1024 * 1024)
+        api.download_artifact(item["id"], work / f"{profile}.zip", item["size_in_bytes"], item["digest"],
+                              2 * c.MAX_APK + 1024 * 1024)
     (work / "plan.json").write_bytes(c.canonical(plan))
 
 
@@ -128,7 +129,7 @@ def verify_inputs(work, tools):
 
 
 def reserve(work, _tools):
-    api = c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN"))
+    api = c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN"), phase="Reserve version and certificate")
     plan = plan_of(work)
     version = plan["version"]
     encoded = c.commitment(plan)
@@ -206,8 +207,9 @@ def transfer(api, ledger_api, work, tools):
 
 
 def deliver(work, tools):
-    transfer(c.GitHub(c.secret("PTK_PRIVATE_RELEASE_WRITE_TOKEN")),
-             c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN")), work, tools)
+    phase = "Transfer and finalize"
+    transfer(c.GitHub(c.secret("PTK_PRIVATE_RELEASE_WRITE_TOKEN"), phase=phase),
+             c.GitHub(c.secret("PTK_PUBLIC_LEDGER_TOKEN"), phase=phase), work, tools)
 
 
 def main():

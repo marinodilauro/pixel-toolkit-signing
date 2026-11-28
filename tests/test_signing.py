@@ -7,8 +7,11 @@ import os
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.request import HTTPSHandler, build_opener
+from urllib.response import addinfourl
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,6 +34,102 @@ def source(**overrides):
 
 def run_api(**overrides):
     return Mock(**{"json.side_effect": [{"full_name": c.SOURCE, "private": True}, source(**overrides)]})
+
+
+class ScriptedHTTPS(HTTPSHandler):
+    """Feed responses through urllib's actual redirect and HTTP error handlers."""
+
+    def __init__(self, *responses):
+        super().__init__()
+        self.requests = []
+        self.responses = iter(responses)
+
+    def https_open(self, request):
+        self.requests.append(request)
+        status, headers, body = next(self.responses)
+        response_headers = Message()
+        for name, value in headers.items():
+            response_headers[name] = value
+        response = addinfourl(io.BytesIO(body), response_headers, request.full_url, status)
+        response.msg = "Synthetic response"
+        return response
+
+
+class GitHubTransportTest(unittest.TestCase):
+    TOKEN = "disposable-fixture"
+    ZIP = f"https://api.github.com/repos/{c.SOURCE}/actions/artifacts/7/zip"
+    RELEASE = f"https://api.github.com/repos/{c.SOURCE}/releases/assets/7"
+    STORAGE = "https://storage.example/asset?signature=private-fixture"
+    DATA = b"synthetic payload"
+    DIGEST = "sha256:" + hashlib.sha256(DATA).hexdigest()
+
+    def client(self, *responses):
+        api = c.GitHub(self.TOKEN, phase="Collect private inputs")
+        transport = ScriptedHTTPS(*responses)
+        api.opener = build_opener(c.HttpsRedirect(), transport)
+        return api, transport.requests
+
+    def test_action_zip_uses_github_json_and_follows_redirect_without_token(self):
+        api, requests = self.client((302, {"Location": self.STORAGE}, b""), (200, {}, self.DATA))
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "artifact.zip"
+            api.download_artifact(7, output, len(self.DATA), self.DIGEST, 4096)
+            self.assertEqual(self.DATA, output.read_bytes())
+        self.assertEqual([self.ZIP, self.STORAGE], [request.full_url for request in requests])
+        self.assertEqual("application/vnd.github+json", requests[0].get_header("Accept"))
+        self.assertEqual("Bearer " + self.TOKEN, requests[0].get_header("Authorization"))
+        self.assertIsNone(requests[1].get_header("Authorization"))
+
+    def test_release_asset_requests_binary_and_handles_direct_or_redirected_download(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), tempfile.TemporaryDirectory() as folder:
+                responses = [(302, {"Location": self.STORAGE}, b"")] if redirect else []
+                api, requests = self.client(*responses, (200, {}, self.DATA))
+                output = Path(folder) / "receipt.json"
+                api.download_release_asset(7, output, len(self.DATA), self.DIGEST, 4096)
+                self.assertEqual(self.DATA, output.read_bytes())
+                self.assertEqual(self.RELEASE, requests[0].full_url)
+                self.assertEqual("application/octet-stream", requests[0].get_header("Accept"))
+                self.assertEqual("Bearer " + self.TOKEN, requests[0].get_header("Authorization"))
+                self.assertEqual(2 if redirect else 1, len(requests))
+                if redirect:
+                    self.assertIsNone(requests[1].get_header("Authorization"))
+
+    def test_release_upload_sends_binary_and_expects_github_json(self):
+        result = {"state": "uploaded", "name": "receipt.json", "size": len(self.DATA), "digest": self.DIGEST}
+        api, requests = self.client((201, {}, c.canonical(result)))
+        url = f"https://uploads.github.com/repos/{c.SOURCE}/releases/42/assets"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "receipt.json"
+            path.write_bytes(self.DATA)
+            api.upload({"id": 42, "draft": True, "upload_url": url + "{?name}"}, path)
+        self.assertEqual(1, len(requests))
+        request = requests[0]
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual(url + "?name=receipt.json", request.full_url)
+        self.assertEqual("application/vnd.github+json", request.get_header("Accept"))
+        self.assertEqual("application/octet-stream", request.get_header("Content-type"))
+        self.assertEqual("Bearer " + self.TOKEN, request.get_header("Authorization"))
+
+    def test_http_failure_identifies_endpoint_and_hop_without_private_data(self):
+        cases = [
+            ([(415, {}, self.DATA)], "GitHub API returned HTTP 415"),
+            ([(302, {"Location": self.STORAGE}, b""), (403, {}, self.DATA)], "redirect target returned HTTP 403"),
+        ]
+        for responses, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                api, _ = self.client(*responses)
+                with self.assertRaises(c.HttpFailure) as failure:
+                    api.download_artifact(7, Path(folder) / "artifact.zip", len(self.DATA), self.DIGEST, 4096)
+                self.assertEqual(f"Collect private inputs [Actions artifact ZIP] {expected}.", str(failure.exception))
+
+    def test_redirect_refuses_plain_http_and_url_credentials(self):
+        for location in ("http://storage.example/asset", "https://secret@storage.example/asset"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as folder:
+                api, requests = self.client((302, {"Location": location}, b""))
+                with self.assertRaisesRegex(c.Rejected, r"^Collect private inputs \[Actions artifact ZIP\] Unexpected GitHub redirect\.$"):
+                    api.download_artifact(7, Path(folder) / "artifact.zip", len(self.DATA), self.DIGEST, 4096)
+                self.assertEqual(1, len(requests))
 
 
 class SigningPolicyTest(unittest.TestCase):
@@ -80,7 +179,7 @@ class SigningPolicyTest(unittest.TestCase):
             api = c.GitHub()
             with patch.object(api, "open", return_value=io.BytesIO(data)):
                 with self.assertRaisesRegex(c.Rejected, "digest"):
-                    api.download("/artifact", root / "tampered", len(data), "sha256:" + "a" * 64, 4096)
+                    api.download_artifact(7, root / "tampered", len(data), "sha256:" + "a" * 64, 4096)
             c.unpack_input(archive, root / "checked")
             with ZipFile(archive, "w") as output:
                 output.writestr("../private-source", b"bad")
@@ -99,15 +198,6 @@ class SigningPolicyTest(unittest.TestCase):
                                     "PTK_DEV_KEYSTORE_B64": "Zg==", "PTK_DEV_CERT_SHA256": "0" * 64}):
             with self.assertRaisesRegex(c.Rejected, "certificate pin"):
                 sign.sign(None, None)
-
-    def test_redirect_drops_auth_and_refuses_plain_http(self):
-        request = c.urllib.request.Request("https://api.github.com/fixture")
-        request.add_unredirected_header("Authorization", "Bearer disposable-fixture")
-        handler = c.HttpsRedirect()
-        target = handler.redirect_request(request, None, 302, "Found", {}, "https://storage.example/fixture")
-        self.assertIsNone(target.get_header("Authorization"))
-        with self.assertRaisesRegex(c.Rejected, "redirect"):
-            handler.redirect_request(request, None, 302, "Found", {}, "http://storage.example/fixture")
 
     def test_public_destination_cannot_receive_private_payloads(self):
         api = c.GitHub()
