@@ -1,0 +1,88 @@
+name: Sign private development APKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Approved private Android CI run ID
+        required: true
+        type: string
+      source_sha:
+        description: Exact approved source SHA
+        required: true
+        type: string
+      source_attempt:
+        description: Approved source run attempt
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: github.repository == 'marinodilauro/pixel-toolkit-signing' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: development-apk-signing
+    concurrency:
+      group: pixel-toolkit-development-publication
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check public rulesets and restricted environment
+        env:
+          PTK_PUBLIC_LEDGER_TOKEN: ${{ github.token }}
+        run: python3 -B sign.py verify-controls "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Install Google signing tools
+        run: |
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
+            manager="${managers[0]}"
+          fi
+          "$manager" --sdk_root="$ANDROID_HOME" --install 'build-tools;35.0.0'
+      - name: Collect private inputs
+        env:
+          PTK_PRIVATE_ACTIONS_READ_TOKEN: ${{ secrets.PTK_PRIVATE_ACTIONS_READ_TOKEN }}
+        run: |
+          umask 077
+          python3 -B sign.py fetch "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Inspect APKs with no signing or transfer credentials
+        run: python3 -B sign.py verify-inputs "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Reserve version and certificate
+        id: reserve
+        env:
+          PTK_PUBLIC_LEDGER_TOKEN: ${{ github.token }}
+        run: python3 -B sign.py reserve "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Sign both APKs
+        if: steps.reserve.outputs.completed != 'true'
+        env:
+          PTK_DEV_CERT_SHA256: ${{ vars.PTK_DEV_CERT_SHA256 }}
+          PTK_DEV_KEYSTORE_B64: ${{ secrets.PTK_DEV_KEYSTORE_B64 }}
+          PTK_DEV_KEYSTORE_PASSWORD: ${{ secrets.PTK_DEV_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          python3 -B sign.py sign "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Verify signed packaging and fingerprints
+        if: steps.reserve.outputs.completed != 'true'
+        run: python3 -B sign.py verify-outputs "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Transfer to the private release and finalize the ledger
+        if: steps.reserve.outputs.completed != 'true'
+        env:
+          PTK_PRIVATE_RELEASE_WRITE_TOKEN: ${{ secrets.PTK_PRIVATE_RELEASE_WRITE_TOKEN }}
+          PTK_PUBLIC_LEDGER_TOKEN: ${{ github.token }}
+        run: python3 -B sign.py deliver "$RUNNER_TEMP/ptk-signing" "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Remove local input and output files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/ptk-signing"
