@@ -1,9 +1,11 @@
 """Policy, cross-repository transport and safe recovery regression tests."""
 
+import base64
 import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -244,6 +246,24 @@ class SigningPolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(c.Rejected, "Conflicting"):
             c.ledger([CERT, c.REF + "v1042-" + "a" * 64, c.REF + "v1042-" + "b" * 64], 1042)
 
+    def test_retry_reuses_exact_unfinished_reservation(self):
+        existing = c.REF + "v1042-" + c.commitment(PLAN)
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            (work / "plan.json").write_bytes(c.canonical(PLAN))
+            output = work / "result"
+            api = Mock()
+            api.json.return_value = [{"ref": CERT}, {"ref": existing}]
+            with patch.dict(os.environ, {"PTK_PUBLIC_LEDGER_TOKEN": "fixture", "GITHUB_OUTPUT": str(output)}), \
+                    patch.object(c, "GitHub", return_value=api), patch.object(c, "tag") as write_tag:
+                sign.reserve(work, None)
+                self.assertEqual("completed=false\n", output.read_text())
+                (work / "plan.json").write_bytes(c.canonical({**PLAN, "run_attempt": 3}))
+                with patch.dict(os.environ, {"PTK_PUBLIC_LEDGER_TOKEN": "fixture"}), \
+                        self.assertRaisesRegex(c.Rejected, "already reserved for another"):
+                    sign.reserve(work, None)
+                write_tag.assert_not_called()
+
     def test_transfer_failure_keeps_draft_and_does_not_finalize(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
@@ -278,6 +298,100 @@ class SigningPolicyTest(unittest.TestCase):
                 sign.transfer(api, ledger_api, work, None)
             self.assertEqual(list(c.ASSETS), [call.args[1].name for call in api.upload.call_args_list])
             self.assertIn(c.REF + "d1042-" + c.commitment(receipt), json.dumps(ledger_api.json.call_args.args[-1]))
+
+
+class SigningDiagnosticsTest(unittest.TestCase):
+    PASSWORD = """ $!&'"%;*+?= """
+    KEY_BYTES = b"synthetic keystore"
+    CERTIFICATE = b"synthetic certificate"
+    TOOL_OUTPUT = b"private fixture error contents"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.tools = self.root / "tools"
+        self.pin = hashlib.sha256(self.CERTIFICATE).hexdigest()
+        pin = patch.object(c, "PIN", self.pin)
+        pin.start()
+        self.addCleanup(pin.stop)
+        self.environment = {
+            sign.PASSWORD_ENV: self.PASSWORD,
+            "PTK_DEV_KEYSTORE_B64": base64.b64encode(self.KEY_BYTES).decode(),
+            "PTK_DEV_CERT_SHA256": self.pin,
+            "RUNNER_TEMP": str(self.root),
+        }
+
+    def result(self, returncode=0, stdout=b"", stderr=b""):
+        return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    def failure(self, responses, expected):
+        with patch.dict(os.environ, self.environment, clear=True), \
+                patch.object(sign.subprocess, "run", side_effect=responses) as tool:
+            with self.assertRaises(c.Rejected) as failure:
+                sign.sign(self.root, self.tools)
+            self.assertEqual(expected, str(failure.exception))
+        self.assertEqual([], list(self.root.iterdir()), "Temporary keystore was not removed")
+        return tool
+
+    def test_invalid_base64_stops_before_invoking_tools(self):
+        self.environment["PTK_DEV_KEYSTORE_B64"] = "%%%private fixture%%%"
+        self.failure([], "The PKCS#12 keystore secret is not valid Base64.").assert_not_called()
+
+    def test_bad_store_and_known_wrong_password_have_distinct_messages(self):
+        self.failure([self.result(1, stderr=self.TOOL_OUTPUT)], "keytool could not open the PKCS#12 keystore.")
+        recognized = b"keytool error: java.io.IOException: keystore password was incorrect"
+        self.failure([self.result(1, stdout=recognized, stderr=self.TOOL_OUTPUT)],
+                     "keytool reported an incorrect PKCS#12 keystore password.")
+
+    def test_absent_alias_is_distinct_from_export_errors(self):
+        absent = f"keytool error: java.lang.Exception: Alias <{sign.KEY_ALIAS}> does not exist".encode()
+        self.failure([self.result(), self.result(1, stderr=absent)],
+                     "The required signing alias is missing from the PKCS#12 keystore.")
+        for result in (self.result(1, stderr=self.TOOL_OUTPUT), self.result()):
+            with self.subTest(code=result.returncode):
+                self.failure([self.result(), result], "keytool could not export the signing certificate.")
+
+    def test_exported_certificate_must_match_pin_before_signing(self):
+        self.failure([self.result(), self.result(stdout=b"different certificate")],
+                     "The keystore does not match the fixed channel certificate.")
+
+    def test_standard_and_native_signing_failures_are_distinct(self):
+        preflight = [self.result(), self.result(stdout=self.CERTIFICATE)]
+        failure = self.result(1, stderr=self.TOOL_OUTPUT)
+        self.failure([*preflight, failure], "Signing the Standard APK with apksigner failed.")
+        self.failure([*preflight, self.result(), failure], "Signing the Native Test APK with apksigner failed.")
+
+    def test_timeouts_and_tool_launch_errors_report_only_command_phase(self):
+        timeout = subprocess.TimeoutExpired([self.PASSWORD], 120, output=self.TOOL_OUTPUT)
+        self.failure([timeout], "Opening the PKCS#12 keystore with keytool timed out.")
+        self.failure([self.result(), OSError(self.TOOL_OUTPUT.decode())],
+                     "Exporting the certificate with keytool could not start the required tool.")
+        self.failure([self.result(), self.result(stdout=self.CERTIFICATE), timeout],
+                     "Signing the Standard APK with apksigner timed out.")
+
+    def test_password_is_unchanged_and_only_present_in_tool_environment(self):
+        responses = iter([self.result(), self.result(stdout=self.CERTIFICATE), self.result(), self.result()])
+
+        def run(args, *, env, **kwargs):
+            self.assertEqual(self.PASSWORD, env[sign.PASSWORD_ENV])
+            self.assertNotIn("PTK_DEV_KEYSTORE_B64", env)
+            self.assertNotIn(self.PASSWORD, " ".join(map(str, args)))
+            self.assertEqual(subprocess.DEVNULL, kwargs["stdin"])
+            key = args[args.index("-keystore" if args[0] == "keytool" else "--ks") + 1]
+            self.assertEqual(self.KEY_BYTES, key.read_bytes())
+            self.assertEqual(0o600, key.stat().st_mode & 0o777)
+            return next(responses)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(sign.subprocess, "run", side_effect=run) as tool:
+            sign.sign(self.root, self.tools)
+        self.assertEqual(4, tool.call_count)
+        self.assertIn("-list", tool.call_args_list[0].args[0])
+        self.assertIn("-exportcert", tool.call_args_list[1].args[0])
+        for profile, call in zip(c.PROFILES, tool.call_args_list[2:], strict=True):
+            self.assertEqual(self.root / f"{profile}.apk", call.args[0][-2])
+            self.assertEqual(self.root / profile / c.SOURCE_FILES[0], call.args[0][-1])
+        self.assertEqual([], list(self.root.iterdir()))
 
 
 if __name__ == "__main__":
